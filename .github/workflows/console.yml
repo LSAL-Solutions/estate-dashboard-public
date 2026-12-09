@@ -1,0 +1,68 @@
+# The estate console (estate.quantlay.world, namespace quantlay-ops), from git to the cluster:
+#   pull request → analyze, tests, and a release build imaged on buildkitd (never pushed)
+#   main         → the same build, pushed, and its digest promoted into quantlay-infra
+#                  platform/quantlay-ops/kustomization.yaml; Flux's `platform` Kustomization applies it.
+# The console is one shared platform service (behind Cloudflare Access), so the owner's merge to main is the go.
+# Nothing is built by hand. Runners: ARC scale set "estate-dashboard" (the quantlay runner image: Flutter 3.47.4,
+# buildctl, PyJWT, the CI app's credentials).
+name: console
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch: {}   # Actions tab → Run workflow (on main: build and promote)
+
+concurrency:
+  group: console-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: registry.local:5000/quantlay/estate-console
+  BUILDKIT_HOST: tcp://buildkitd.arc-runners.svc.cluster.local:1234
+  # where a guided tour may return the visitor (the live résumé); one variable across quantlay, axis-study and
+  # estate-dashboard, read by ci/build_web.sh
+  DEMO_EMBED_ORIGINS: ${{ vars.DEMO_EMBED_ORIGINS }}
+
+jobs:
+  test:
+    runs-on: estate-dashboard
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: flutter pub get
+      - name: Analyze
+        run: flutter analyze
+      - name: Tests
+        run: flutter test
+
+  image:
+    needs: test
+    runs-on: estate-dashboard
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the console (release, same-origin /api, stamped app script)
+        run: flutter pub get && ci/build_web.sh
+      - name: Image
+        id: image
+        run: |
+          push=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          buildctl build --frontend dockerfile.v0 --local context=. --local dockerfile=deploy \
+            --opt build-arg:REVISION=${{ github.sha }} \
+            --output type=image,name=${IMAGE}:${{ github.sha }},push=${push},registry.insecure=true \
+            --metadata-file image.json
+          digest=$(python3 -c "import json;print(json.load(open('image.json'))['containerimage.digest'])")
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "${IMAGE}@${digest} (from ${{ github.sha }}, pushed: ${push})" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Promote to the platform (main only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          python3 ci/promote.py --app estate-console --image "$IMAGE" --env shared \
+            --overlay platform/quantlay-ops/kustomization.yaml \
+            --digest ${{ steps.image.outputs.digest }} --tree $(git rev-parse HEAD^{tree})

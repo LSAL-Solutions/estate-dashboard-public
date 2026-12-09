@@ -1,0 +1,8 @@
+# Local hot-reload lane only (scripts/dev_lane.sh): the Flutter dev server forwards /api/ to the
+# in-cluster ops service, the same path nginx serves in the cluster, so the app keeps QUANTLAY_ESTATE_URL=/api.
+# Reads only: writes need the Cloudflare Access JWT, which a LAN lane does not carry.
+server:
+  proxy:
+    - prefix: /api/
+      target: http://10.43.1.11:8710/
+      replace: /
